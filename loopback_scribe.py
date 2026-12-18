@@ -76,21 +76,67 @@ def _resample_mono(arr, src_rate, dst_rate):
     return np.interp(x_dst, x_src, arr).astype(np.float32)
 
 
+def list_loopback_devices(pa):
+    """列出所有 WASAPI loopback 设备。"""
+    return [d for d in (pa.get_device_info_by_index(i)
+            for i in range(pa.get_device_count()))
+            if d.get("isLoopbackDevice")]
+
+
+def pick_loopback_device(pa, pyaudio, wanted=None):
+    """选 loopback 设备, 多级兜底, 找不到时报错并列出可用设备。
+
+    顺序: --device 指定(序号或名字片段) -> 默认输出设备同名 loopback
+    -> 名字互相包含 -> 只有一个 loopback 时直接用它 -> 报错列清单。
+    """
+    loops = list_loopback_devices(pa)
+    if not loops:
+        raise RuntimeError("没有找到 WASAPI loopback 设备, 请确认声卡驱动正常")
+    if wanted:
+        for d in loops:
+            if str(d["index"]) == str(wanted) or wanted.lower() in d["name"].lower():
+                return d
+        raise RuntimeError(
+            f"--device {wanted!r} 没匹配到 loopback 设备, 可用设备:\n" +
+            "\n".join(f"  {d['index']}: {d['name']}" for d in loops))
+    wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+    default = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+    for d in loops:
+        if default["name"] in d["name"] or d["name"] in default["name"]:
+            return d
+    # 名字对不上时按共同前缀找最像的
+    def common(a, b):
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return n
+    best = max(loops, key=lambda d: common(d["name"], default["name"]))
+    if common(best["name"], default["name"]) >= 4:
+        print(f"[capture] 默认输出 {default['name']!r} 无同名 loopback, "
+              f"改用最接近的 {best['name']!r}", file=sys.stderr)
+        return best
+    if len(loops) == 1:
+        return loops[0]
+    raise RuntimeError(
+        f"默认输出设备 {default['name']!r} 找不到对应的 loopback 设备, "
+        f"请用 --device 指定序号, 可用设备:\n" +
+        "\n".join(f"  {d['index']}: {d['name']}" for d in loops))
+
+
 def capture_loopback(q: queue.Queue, device=None):
     """WASAPI loopback 抓系统音频 (Windows)。需 pyaudiowpatch。
 
     WASAPI loopback 必须按设备原生采样率/声道数打开, 否则报
     [Errno -9997] Invalid sample rate。先按原生格式采集, 再降混单声道
-    并重采样到 SR(16000Hz) 后送入 VAD。
+    并重采样到 SR(16000Hz) 后送入 VAD。采样率/声道数从设备自适应读取,
+    不同声卡不用改代码。
     """
     import pyaudiowpatch as pyaudio
     pa = pyaudio.PyAudio()
-    if device is None:
-        wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-        default = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
-        device = next(d for d in (pa.get_device_info_by_index(i)
-                      for i in range(pa.get_device_count()))
-                      if d.get("isLoopbackDevice") and default["name"] in d["name"])
+    if device is None or isinstance(device, str):
+        device = pick_loopback_device(pa, pyaudio, device)
     native_rate = int(device["defaultSampleRate"])
     channels = int(device["maxInputChannels"]) or 1
     native_frame = max(1, native_rate * FRAME_MS // 1000)
@@ -140,7 +186,7 @@ async def main_async(args):
     out.write_text(f"# 转写记录 {datetime.now():%Y-%m-%d %H:%M}\n\n", encoding="utf-8")
 
     q: queue.Queue = queue.Queue()
-    threading.Thread(target=capture_loopback, args=(q,), daemon=True).start()
+    threading.Thread(target=capture_loopback, args=(q, args.device), daemon=True).start()
     seg = Segmenter(silence_s=args.silence)
 
     try:
@@ -176,7 +222,18 @@ def main():
     ap.add_argument("--lang", default="auto", help="识别语言 (auto/zh/en)")
     ap.add_argument("--silence", type=float, default=1.2, help="静音切分阈值(秒)")
     ap.add_argument("--overlap", type=float, default=2.0, help="CapsWriter 分段重叠(秒)")
+    ap.add_argument("--device", default=None,
+                    help="loopback 设备序号或名字片段, 默认自动匹配系统默认输出")
+    ap.add_argument("--list-devices", action="store_true", help="列出可用 loopback 设备后退出")
     args = ap.parse_args()
+    if args.list_devices:
+        import pyaudiowpatch as pyaudio
+        pa = pyaudio.PyAudio()
+        for d in list_loopback_devices(pa):
+            print(f"{d['index']}: {d['name']} "
+                  f"@ {int(d['defaultSampleRate'])}Hz x{int(d['maxInputChannels'])}ch")
+        pa.terminate()
+        return
     try:
         asyncio.run(main_async(args))
     except KeyboardInterrupt:
